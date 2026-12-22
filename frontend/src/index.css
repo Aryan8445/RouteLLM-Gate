@@ -1,0 +1,46 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #f7f7f5;
+    color: #19191b;
+    font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.num {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.ledger-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.ledger-scroll::-webkit-scrollbar-track {
+  background: #f7f7f5;
+}
+
+.ledger-scroll::-webkit-scrollbar-thumb {
+  background: #c4c4bc;
+}

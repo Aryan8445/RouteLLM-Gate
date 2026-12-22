@@ -1,0 +1,50 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    environment:
+      ROUTELLM_MODE: simulate
+      REDIS_URL: redis://redis:6379/0
+      ROUTELLM_DATA_DIR: /app/data
+    volumes:
+      - gate-data:/app/data
+    depends_on:
+      - redis
+    ports:
+      - "8002:8002"
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - gateway
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    depends_on:
+      - prometheus
+    ports:
+      - "3000:3000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    depends_on:
+      - gateway
+    ports:
+      - "5175:80"
+
+volumes:
+  gate-data:

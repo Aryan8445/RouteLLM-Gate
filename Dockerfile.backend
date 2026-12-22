@@ -1,0 +1,12 @@
+FROM python:3.10-slim
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY backend ./backend
+
+RUN pip install --no-cache-dir .
+
+ENV ROUTELLM_DATA_DIR=/app/data
+EXPOSE 8002
+
+CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8002"]

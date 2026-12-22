@@ -1,0 +1,27 @@
+[project]
+name = "routellm-gate"
+version = "0.1.0"
+description = "OpenAI-compatible LLM gateway with complexity routing, semantic cache, token-bucket rate limits, per-team budgets, provider failover circuit breakers, and Prometheus metrics."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "httpx>=0.27.0",
+    "numpy>=1.26.0,<2.0",
+    "redis>=5.1.0",
+    "prometheus-client>=0.21.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["backend*"]

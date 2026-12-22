@@ -1,0 +1,12 @@
+.venv
+node_modules
+__pycache__
+*.pyc
+.env
+data/gateway.db
+data/*.db-wal
+data/*.db-shm
+dist
+.pytest_cache
+*.egg-info
+*.log
