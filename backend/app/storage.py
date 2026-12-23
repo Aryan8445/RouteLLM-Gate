@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
-from typing import Optional
+from typing import Iterator, Optional
 
 from .config import DB_PATH
 from .schemas import RequestTrace, TeamConfig
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
+_INITIALIZED_DB: Optional[str] = None
 
 DEFAULT_TEAMS = [
     ("platform-core", "Platform Core", "sk-gate-platform-01", 25.0, 0.0, 60, 12, "all"),
@@ -17,40 +19,45 @@ DEFAULT_TEAMS = [
 ]
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS teams (
-            team_id TEXT PRIMARY KEY,
-            display_name TEXT NOT NULL,
-            api_key TEXT UNIQUE NOT NULL,
-            monthly_budget_usd REAL NOT NULL,
-            spent_usd REAL NOT NULL DEFAULT 0.0,
-            rpm_limit INTEGER NOT NULL,
-            burst_capacity INTEGER NOT NULL,
-            allowed_tier TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS traces (
-            trace_id TEXT PRIMARY KEY,
-            timestamp TEXT NOT NULL,
-            team_id TEXT NOT NULL,
-            payload_json TEXT NOT NULL
-        )
-        """
-    )
-    return conn
-
-
-def init_db() -> None:
+def _ensure_schema() -> None:
+    global _INITIALIZED_DB
+    target = str(DB_PATH)
+    if _INITIALIZED_DB == target and DB_PATH.exists():
+        return
     with _LOCK:
-        with _connect() as conn:
+        if _INITIALIZED_DB == target and DB_PATH.exists():
+            return
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(target, timeout=15.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS teams (
+                    team_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    api_key TEXT UNIQUE NOT NULL,
+                    monthly_budget_usd REAL NOT NULL,
+                    spent_usd REAL NOT NULL DEFAULT 0.0,
+                    rpm_limit INTEGER NOT NULL,
+                    burst_capacity INTEGER NOT NULL,
+                    allowed_tier TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS traces (
+                    trace_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    team_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(timestamp DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_traces_team_ts ON traces(team_id, timestamp DESC)")
             for row in DEFAULT_TEAMS:
                 conn.execute(
                     """
@@ -60,6 +67,30 @@ def init_db() -> None:
                     """,
                     row,
                 )
+            conn.commit()
+        finally:
+            conn.close()
+        _INITIALIZED_DB = target
+
+
+@contextlib.contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
+    _ensure_schema()
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    _ensure_schema()
 
 
 def list_teams() -> list[TeamConfig]:
@@ -86,8 +117,33 @@ def add_team_spend(team_id: str, amount_usd: float) -> None:
     with _LOCK:
         with _connect() as conn:
             conn.execute(
-                "UPDATE teams SET spent_usd = ROUND(spent_usd + ?, 6) WHERE team_id = ?",
+                "UPDATE teams SET spent_usd = MAX(0.0, ROUND(spent_usd + ?, 6)) WHERE team_id = ?",
                 (amount_usd, team_id),
+            )
+
+
+def reserve_team_budget(team_id: str, reserve_usd: float) -> bool:
+    amount = max(0.000001, reserve_usd)
+    with _LOCK:
+        with _connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE teams
+                SET spent_usd = ROUND(spent_usd + ?, 6)
+                WHERE team_id = ? AND (spent_usd < monthly_budget_usd)
+                """,
+                (amount, team_id),
+            )
+            return cur.rowcount == 1
+
+
+def reconcile_team_spend(team_id: str, reserved_usd: float, actual_usd: float) -> None:
+    delta = actual_usd - max(0.000001, reserved_usd)
+    with _LOCK:
+        with _connect() as conn:
+            conn.execute(
+                "UPDATE teams SET spent_usd = MAX(0.0, ROUND(spent_usd + ?, 6)) WHERE team_id = ?",
+                (delta, team_id),
             )
 
 

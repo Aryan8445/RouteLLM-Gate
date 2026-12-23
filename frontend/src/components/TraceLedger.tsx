@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Check, X } from "lucide-react";
 import type { RequestTrace, TeamConfig } from "../types";
 
@@ -33,6 +33,19 @@ export function TraceLedger({ traces, teams }: Props) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selected, setSelected] = useState<RequestTrace | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (selected && !traces.some((t) => t.trace_id === selected.trace_id)) {
+      setSelected(null);
+    }
+  }, [traces, selected]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const filtered = useMemo(() => {
     return traces.filter((t) => {
@@ -47,10 +60,15 @@ export function TraceLedger({ traces, teams }: Props) {
     });
   }, [traces, teamFilter, statusFilter]);
 
-  function copyJson(trace: RequestTrace) {
-    navigator.clipboard.writeText(JSON.stringify(trace, null, 2));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+  async function copyJson(trace: RequestTrace) {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(trace, null, 2));
+      setCopied(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+    }
   }
 
   return (

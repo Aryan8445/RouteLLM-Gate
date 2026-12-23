@@ -33,6 +33,7 @@ class ProviderSpec:
     simulated_outage: bool = False
     total_requests: int = 0
     total_failures: int = 0
+    probe_in_flight: bool = False
     latency_history: list[float] = field(default_factory=list)
 
 
@@ -72,8 +73,14 @@ class ProviderRegistry:
             if spec.circuit_state == CircuitState.OPEN:
                 if (time.time() - spec.opened_at) >= CB_RECOVERY_SECONDS:
                     spec.circuit_state = CircuitState.HALF_OPEN
+                    spec.probe_in_flight = True
                     return True
                 return False
+            if spec.circuit_state == CircuitState.HALF_OPEN:
+                if spec.probe_in_flight:
+                    return False
+                spec.probe_in_flight = True
+                return True
             return True
 
     def record_success(self, name: str, latency_ms: float) -> None:
@@ -82,6 +89,7 @@ class ProviderRegistry:
             spec.total_requests += 1
             spec.consecutive_failures = 0
             spec.circuit_state = CircuitState.CLOSED
+            spec.probe_in_flight = False
             spec.latency_history.append(latency_ms)
             if len(spec.latency_history) > 100:
                 spec.latency_history.pop(0)
@@ -92,7 +100,9 @@ class ProviderRegistry:
             spec.total_requests += 1
             spec.total_failures += 1
             spec.consecutive_failures += 1
-            if spec.consecutive_failures >= CB_FAILURE_THRESHOLD:
+            was_half_open = spec.circuit_state == CircuitState.HALF_OPEN
+            spec.probe_in_flight = False
+            if was_half_open or spec.consecutive_failures >= CB_FAILURE_THRESHOLD:
                 spec.circuit_state = CircuitState.OPEN
                 spec.opened_at = time.time()
 
@@ -106,6 +116,7 @@ class ProviderRegistry:
             spec.circuit_state = CircuitState.CLOSED
             spec.consecutive_failures = 0
             spec.opened_at = 0.0
+            spec.probe_in_flight = False
 
     def status_list(self) -> list[ProviderStatus]:
         with self._lock:
@@ -140,7 +151,9 @@ class ProviderRegistry:
 
         if MODE == "live":
             t0 = time.perf_counter()
-            if name == "openai-mini" and OPENAI_API_KEY:
+            if name == "openai-mini":
+                if not OPENAI_API_KEY:
+                    raise RuntimeError("openai-mini: OPENAI_API_KEY is not configured in live mode")
                 async with httpx.AsyncClient(timeout=20.0) as client:
                     r = await client.post(
                         "https://api.openai.com/v1/chat/completions",
@@ -161,7 +174,9 @@ class ProviderRegistry:
                         int(usage.get("completion_tokens", max(8, len(text.split())))),
                         round((time.perf_counter() - t0) * 1000.0, 2),
                     )
-            if name == "anthropic-sonnet" and ANTHROPIC_API_KEY:
+            if name == "anthropic-sonnet":
+                if not ANTHROPIC_API_KEY:
+                    raise RuntimeError("anthropic-sonnet: ANTHROPIC_API_KEY is not configured in live mode")
                 async with httpx.AsyncClient(timeout=20.0) as client:
                     r = await client.post(
                         "https://api.anthropic.com/v1/messages",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Database, RefreshCw, Trash2, Zap } from "lucide-react";
 import { api } from "./api";
 import { MetricsStrip } from "./components/MetricsStrip";
@@ -16,8 +16,10 @@ export default function App() {
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     const [ov, tm, pv, tr, cs] = await Promise.all([
       api.getOverview(),
       api.getTeams(),
@@ -25,15 +27,17 @@ export default function App() {
       api.getTraces(),
       api.getCacheStats(),
     ]);
+    if (seq !== reqSeqRef.current) return;
     setOverview(ov);
     setTeams(tm);
     setProviders(pv);
     setTraces(tr);
     setCacheStats(cs);
+    setNotice((prev) => (prev === "Backend unreachable." ? null : prev));
   }, []);
 
   useEffect(() => {
-    refresh().catch(() => setNotice("Backend unreachable on :8002."));
+    refresh().catch(() => setNotice("Backend unreachable."));
     const timer = window.setInterval(() => {
       refresh().catch(() => {});
     }, 5000);
@@ -55,19 +59,31 @@ export default function App() {
   }
 
   async function handleClearLedger() {
-    await Promise.all([api.clearTraces(), api.clearCache()]);
-    await refresh();
-    setNotice("Cleared trace ledger and semantic cache.");
+    try {
+      await Promise.all([api.clearTraces(), api.clearCache()]);
+      await refresh();
+      setNotice("Cleared trace ledger and semantic cache.");
+    } catch {
+      setNotice("Failed to clear trace ledger.");
+    }
   }
 
   async function handleToggleOutage(name: string, nextOutage: boolean) {
-    await api.patchProvider(name, { simulated_outage: nextOutage });
-    await refresh();
+    try {
+      await api.patchProvider(name, { simulated_outage: nextOutage });
+      await refresh();
+    } catch {
+      setNotice(`Failed to update provider ${name}.`);
+    }
   }
 
   async function handleResetCircuit(name: string) {
-    await api.patchProvider(name, { reset_circuit: true });
-    await refresh();
+    try {
+      await api.patchProvider(name, { reset_circuit: true });
+      await refresh();
+    } catch {
+      setNotice(`Failed to reset circuit for ${name}.`);
+    }
   }
 
   async function handleUpdateTeam(
@@ -79,8 +95,12 @@ export default function App() {
       reset_spend?: boolean;
     },
   ) {
-    await api.patchTeam(teamId, body);
-    await refresh();
+    try {
+      await api.patchTeam(teamId, body);
+      await refresh();
+    } catch {
+      setNotice(`Failed to update team ${teamId}.`);
+    }
   }
 
   async function handleSendCompletion(apiKey: string, model: string, prompt: string) {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -38,14 +39,15 @@ from .schemas import (
     TeamUpdate,
 )
 from .storage import (
-    add_team_spend,
     clear_traces,
     get_team,
     get_team_by_key,
     init_db,
     list_teams,
     list_traces,
+    reconcile_team_spend,
     record_trace,
+    reserve_team_budget,
     update_team,
 )
 
@@ -63,9 +65,15 @@ app = FastAPI(
     lifespan=_lifespan,
 )
 
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5175,http://127.0.0.1:5175").split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -137,6 +145,7 @@ def metrics() -> Response:
 async def _execute_completion(
     req: ChatCompletionRequest,
     team: TeamConfig,
+    force_fail_provider: Optional[str] = None,
 ) -> tuple[dict, dict[str, str], int]:
     trace_id = f"tr_{uuid.uuid4().hex[:12]}"
     t0 = time.perf_counter()
@@ -235,7 +244,8 @@ async def _execute_completion(
             429,
         )
 
-    cached, sim = cache.lookup(prompt)
+    cache_scope = f"{team.allowed_tier}:{req.model}:{round(req.temperature, 1)}"
+    cached, sim = cache.lookup(prompt, scope=cache_scope)
     if cached is not None:
         latency_ms = round(max(1.2, (time.perf_counter() - t0) * 1000.0), 2)
         completion_tokens = max(8, len(cached.response_text.split()))
@@ -310,7 +320,49 @@ async def _execute_completion(
     last_error = "No healthy providers available."
     prev_failed: Optional[str] = None
 
+    reserved_usd = max(0.000001, baseline_est)
+    if not reserve_team_budget(team.team_id, reserved_usd):
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        msg = f"Team budget exhausted (${team.spent_usd:.4f} / ${team.monthly_budget_usd:.4f})."
+        trace = RequestTrace(
+            trace_id=trace_id,
+            timestamp=_utc_now_iso(),
+            team_id=team.team_id,
+            requested_model=req.model,
+            selected_provider="none",
+            selected_model="blocked",
+            complexity=complexity,
+            route_reason="Monthly team spend budget exhausted.",
+            status_code=402,
+            cache_hit=False,
+            cache_similarity=sim,
+            failover_attempts=[],
+            prompt_tokens=prompt_tokens_est,
+            completion_tokens=0,
+            cost_usd=0.0,
+            baseline_cost_usd=0.0,
+            latency_ms=latency_ms,
+            prompt_preview=prompt_preview,
+            error=msg,
+        )
+        record_trace(trace)
+        REQUESTS_TOTAL.labels(team_id=team.team_id, provider="none", status_code="402").inc()
+        LATENCY_MS.labels(provider="none", cache_hit="false").observe(latency_ms)
+        return (
+            {
+                "error": {"message": msg, "type": "insufficient_budget", "code": "budget_exceeded"},
+                "trace_id": trace_id,
+            },
+            {"X-Trace-Id": trace_id, "X-Cache": "MISS"},
+            402,
+        )
+
     for candidate in chain:
+        if force_fail_provider and candidate == force_fail_provider:
+            last_error = f"{candidate}: simulated probe failover"
+            failover_attempts.append(f"{candidate}:probe_failover")
+            prev_failed = candidate
+            continue
         if not registry.can_attempt(candidate):
             failover_attempts.append(f"{candidate}:circuit_open")
             prev_failed = candidate
@@ -323,10 +375,11 @@ async def _execute_completion(
             spec = registry.providers[candidate]
             cost = registry.compute_cost(candidate, p_tok, c_tok)
             baseline_cost = registry.baseline_frontier_cost(p_tok, c_tok)
-            add_team_spend(team.team_id, cost)
-            cache.store(prompt, reply, spec.model, candidate)
+            reconcile_team_spend(team.team_id, reserved_usd, cost)
+            cache.store(prompt, reply, spec.model, candidate, scope=cache_scope)
 
-            total_latency = round(prov_latency + (time.perf_counter() - t0) * 1000.0, 2)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            total_latency = round(elapsed_ms if MODE == "live" else (prov_latency + elapsed_ms), 2)
             trace = RequestTrace(
                 trace_id=trace_id,
                 timestamp=_utc_now_iso(),
@@ -405,6 +458,7 @@ async def _execute_completion(
             failover_attempts.append(f"{candidate}:error")
             prev_failed = candidate
 
+    reconcile_team_spend(team.team_id, reserved_usd, 0.0)
     _sync_circuit_gauges()
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     trace = RequestTrace(
@@ -587,7 +641,7 @@ async def simulate_burst() -> dict:
     teams = {t.team_id: t for t in list_teams()}
     scenarios = [
         ("product-search", "auto", "Summarize our refund window for annual subscriptions."),
-        ("platform-core", "auto", "Summarize our refund window for annual subscriptions?"),
+        ("product-search", "auto", "Summarize our refund window for annual subscriptions?"),
         (
             "platform-core",
             "auto",
@@ -618,28 +672,23 @@ async def simulate_burst() -> dict:
 
     platform_team = get_team("platform-core")
     if platform_team:
-        prev_outage = registry.providers["openai-mini"].simulated_outage
-        registry.set_outage("openai-mini", True)
-        try:
-            payload, _, status_code = await _execute_completion(
-                ChatCompletionRequest(
-                    model="auto",
-                    messages=[ChatMessage(role="user", content="Ping status check for failover probe.")],
-                ),
-                platform_team,
-            )
-            results.append(
-                {
-                    "team_id": "platform-core",
-                    "status_code": status_code,
-                    "provider": payload.get("gateway", {}).get("selected_provider", "none"),
-                    "cache_hit": False,
-                    "simulated_failover": True,
-                }
-            )
-        finally:
-            registry.set_outage("openai-mini", prev_outage)
-            registry.reset_circuit("openai-mini")
+        payload, _, status_code = await _execute_completion(
+            ChatCompletionRequest(
+                model="auto",
+                messages=[ChatMessage(role="user", content="Ping status check for failover probe.")],
+            ),
+            platform_team,
+            force_fail_provider="openai-mini",
+        )
+        results.append(
+            {
+                "team_id": "platform-core",
+                "status_code": status_code,
+                "provider": payload.get("gateway", {}).get("selected_provider", "none"),
+                "cache_hit": False,
+                "simulated_failover": True,
+            }
+        )
 
     _sync_circuit_gauges()
     return {"executed": len(results), "results": results}

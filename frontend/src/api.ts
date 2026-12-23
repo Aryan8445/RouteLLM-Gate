@@ -64,7 +64,10 @@ export const api = {
         messages: [{ role: "user", content: prompt }],
       }),
     });
-    const body = (await res.json()) as CompletionResponse;
+    const ct = res.headers.get("content-type") || "";
+    const body = ct.includes("application/json")
+      ? ((await res.json()) as CompletionResponse)
+      : ({ error: { message: `Gateway returned non-JSON HTTP ${res.status}`, code: "bad_response", type: "gateway_error" } } as CompletionResponse);
     return { status: res.status, body, cacheHeader: res.headers.get("X-Cache") };
   },
 };

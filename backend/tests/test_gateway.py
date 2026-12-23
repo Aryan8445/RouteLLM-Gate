@@ -18,10 +18,16 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     import backend.app.config as cfg
     import backend.app.storage as storage
+    import backend.app.providers as providers
+    import backend.app.cache as cache
+    import backend.app.rate_limiter as rate_limiter
     import backend.app.main as main
 
     importlib.reload(cfg)
     importlib.reload(storage)
+    importlib.reload(providers)
+    importlib.reload(cache)
+    importlib.reload(rate_limiter)
     importlib.reload(main)
 
     with TestClient(main.app) as tc:
@@ -190,3 +196,51 @@ def test_prometheus_metrics_and_overview(client: TestClient) -> None:
     assert m.status_code == 200
     assert "routellm_requests_total" in m.text
     assert "routellm_circuit_state" in m.text
+
+
+def test_semantic_cache_blocks_numeric_id_collisions_and_cross_tier_leaks(client: TestClient) -> None:
+    h_plat = _headers("sk-gate-platform-01")
+    h_search = _headers("sk-gate-search-02")
+
+    r1 = client.post(
+        "/v1/chat/completions",
+        headers=h_plat,
+        json={"model": "auto", "messages": [{"role": "user", "content": "Check delivery status for order 12345 right now."}]},
+    )
+    assert r1.status_code == 200
+    assert r1.headers["X-Cache"] == "MISS"
+
+    r2 = client.post(
+        "/v1/chat/completions",
+        headers=h_plat,
+        json={"model": "auto", "messages": [{"role": "user", "content": "Check delivery status for order 67890 right now."}]},
+    )
+    assert r2.status_code == 200
+    assert r2.headers["X-Cache"] == "MISS"
+
+    r3 = client.post(
+        "/v1/chat/completions",
+        headers=h_search,
+        json={"model": "auto", "messages": [{"role": "user", "content": "Check delivery status for order 12345 right now."}]},
+    )
+    assert r3.status_code == 200
+    assert r3.headers["X-Cache"] == "MISS"
+
+
+def test_half_open_circuit_allows_single_probe() -> None:
+    from backend.app.providers import ProviderRegistry
+    from backend.app.schemas import CircuitState
+
+    reg = ProviderRegistry()
+    reg.record_failure("openai-mini")
+    reg.record_failure("openai-mini")
+    assert reg.providers["openai-mini"].circuit_state == CircuitState.OPEN
+    reg.providers["openai-mini"].opened_at = 0.0
+
+    assert reg.can_attempt("openai-mini") is True
+    assert reg.providers["openai-mini"].circuit_state == CircuitState.HALF_OPEN
+    assert reg.can_attempt("openai-mini") is False
+
+    reg.record_failure("openai-mini")
+    assert reg.providers["openai-mini"].circuit_state == CircuitState.OPEN
+    assert reg.providers["openai-mini"].probe_in_flight is False
